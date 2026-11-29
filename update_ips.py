@@ -26,26 +26,11 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # 普通源。?port= 是本地默认端口，请求前会去掉。
 SOURCES: Dict[str, str] = {
-    # 测速优选
-    "mjz_best": "https://cf.junzhen.qzz.io/best_ips.txt",
-    "mjz_bj": "https://cf.junzhen.qzz.io/best_ips_bj.txt",
-    
-    # 聚合
-    "yuanxiawan": "https://raw.githubusercontent.com/yuanxiawan/cfipv4db/refs/heads/main/cfip.txt",
-    
-    # bestcf.pages.dev 镜像（国家分包的见 GROUPED_SOURCES）
-    "bestcf_wetest": "https://bestcf.pages.dev/wetest/ipv4.txt",
-    "bestcf_cfyes_v4": "https://bestcf.pages.dev/cfyes/ipv4.txt",
-    "bestcf_cfyes_v6": "https://bestcf.pages.dev/cfyes/ipv6.txt",
-    "bestcf_cmliu": "https://bestcf.pages.dev/cmliu/all.txt",
-    "bestcf_vvhan_v6": "https://bestcf.pages.dev/vvhan/ipv6.txt",
-    "bestcf_vps789_top100": "https://bestcf.pages.dev/vps789/top100.txt",
-    
-    #域名
-    "域名": "https://bestcf.pages.dev/domain/all.txt",
-    
-    #WARP
-    "核心段": "https://warp-masque-bestip.pages.dev/?ips=50&level=p0&port=random",
+    "cfyes": "https://bestcf.pages.dev/cfyes/ipv6.txt",
+    "IPDB": "https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/BestCF/bestcfv6.txt",
+    "vvhan": "https://bestcf.pages.dev/vvhan/ipv6.txt",
+    "joname1": "https://raw.githubusercontent.com/joname1/BestCFip/refs/heads/main/ipv6.txt",
+    "nirevil": "https://bestcf.pages.dev/nirevil/ipv6.txt",
 }
 
 # 模板, 国家码, 路径里用小写还是大写
