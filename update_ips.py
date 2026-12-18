@@ -61,6 +61,7 @@ SOURCES: Dict[str, str] = {
     #WARP
     "核心段": "https://warp-masque-bestip.pages.dev/?ips=50&level=p0&port=random",
     "核心段IPV6": "https://bestcf.pages.dev/WARP/WARP-IPv6.txt",
+    
 }
 
 # 模板, 国家码, 路径里用小写还是大写
@@ -907,10 +908,8 @@ class Collector:
     def lines_by_cc(self) -> Dict[str, List[str]]:
         grouped: Dict[str, List[str]] = defaultdict(list)
         for item in self.best.values():
+            # 输出格式固定为：IP:端口#国家代码；不输出城市、地区或来源名称。
             line = f"{format_host(item.host)}:{item.port}#{item.cc}"
-            if item.region:
-                # 输出格式：IP:端口#国家代码|地区；没有地区时只输出国家代码。
-                line += f"|{item.region}"
             grouped[item.cc].append(line)
         for rows in grouped.values():
             rows.sort(key=_line_sort_key)
@@ -1139,7 +1138,7 @@ proxy-groups:
     sub_jobs = [job for job in build_jobs() if job.is_subscription]
     assert len(sub_jobs) == sum(1 for value in SOURCES.values() if value.lower().startswith("sub://"))
 
-    # 输出仅包含真实地区；来源名和运营商名均不得冒充地区。
+    # 输出只保留国家代码；不输出地区、城市、来源名或运营商名。
     output_check = Collector()
     no_region = parse_record(
         "2.27.109.62:443", default_cc="HK", source_region="tiancheng3"
@@ -1158,7 +1157,10 @@ proxy-groups:
     assert no_fake_region and no_fake_region.region == ""
     output_check = Collector()
     output_check.add(washington)
-    assert output_check.lines_by_cc()["US"] == ["2.27.109.62:443#US|华盛顿"]
+    assert output_check.lines_by_cc()["US"] == ["2.27.109.62:443#US"]
+    output_check = Collector()
+    output_check.add(tokyo)
+    assert output_check.lines_by_cc()["JP"] == ["2.27.109.62:443#JP"]
 
 
 # ============================================================
