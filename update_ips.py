@@ -49,6 +49,9 @@ SOURCES: Dict[str, str] = {
     #域名
     "域名": "https://bestcf.pages.dev/domain/all.txt",
     #订阅
+    "天诚 5": "https://api.soso.sryze.cc/AutoSubFBot.txt",
+    "天诚 1": "https://bestcf.pages.dev/tiancheng/all.txt",
+    "天诚 2": "https://bestcf.pages.dev/tiancheng2/all.txt",
     "CM": "sub://sub.cmliussss.net",
     "Mia": "sub://sub.mia.xx.kg",
     "Moist_R": "sub://owo.o00o.ooo",
