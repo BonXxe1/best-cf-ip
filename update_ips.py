@@ -32,11 +32,10 @@ SOURCES: Dict[str, str] = {
     "joname1": "https://raw.githubusercontent.com/joname1/BestCFip/refs/heads/main/ipv6.txt",
     "nirevil": "https://bestcf.pages.dev/nirevil/ipv6.txt",
     "bestcf_cmliu": "https://bestcf.pages.dev/cmliu/all.txt",
-    "bestcf_vps789_top100": "https://bestcf.pages.dev/vps789/top300.txt",
+    "bestcf_vps789_top300": "https://bestcf.pages.dev/vps789/top300.txt",
     #域名
     "域名": "https://bestcf.pages.dev/domain/all.txt",
     #订阅
-    "天诚 5": "https://api.soso.sryze.cc/AutoSubFBot.txt",
     "CM": "sub://sub.cmliussss.net",
     "Mia": "sub://sub.mia.xx.kg",
     "Moist_R": "sub://owo.o00o.ooo",
