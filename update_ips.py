@@ -60,6 +60,7 @@ SOURCES: Dict[str, str] = {
     "DanFeng": "sub://sub.danfeng.eu.org",
     #WARP
     "核心段": "https://warp-masque-bestip.pages.dev/?ips=50&level=p0&port=random",
+    "核心段IPV6": "https://bestcf.pages.dev/WARP/WARP-IPv6.txt",
 }
 
 # 模板, 国家码, 路径里用小写还是大写
