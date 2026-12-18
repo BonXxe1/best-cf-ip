@@ -210,6 +210,124 @@ CN_NAMES = sorted(
     key=lambda item: -len(item[0]),
 )
 
+
+# 城市 / 地区映射。只有备注中明确出现这些位置标识时才输出地区；
+# 不会把来源名称（例如 tiancheng3、proxifly）当作地区。
+AIRPORT_REGIONS = {
+    "HKG": "香港", "MFM": "澳门", "SIN": "新加坡",
+    "NRT": "东京", "HND": "东京", "KIX": "大阪", "FUK": "福冈", "OKA": "冲绳",
+    "ICN": "首尔", "GMP": "首尔", "TPE": "台北", "KHH": "高雄",
+    "LAX": "洛杉矶", "SJC": "圣何塞", "SFO": "旧金山", "SEA": "西雅图",
+    "DFW": "达拉斯", "ORD": "芝加哥", "IAD": "华盛顿", "EWR": "纽瓦克",
+    "ATL": "亚特兰大", "MIA": "迈阿密", "DEN": "丹佛", "PHX": "凤凰城",
+    "BOS": "波士顿", "SLC": "盐湖城", "LAS": "拉斯维加斯", "MCI": "堪萨斯城",
+    "MSP": "明尼阿波利斯", "DTW": "底特律", "CLT": "夏洛特", "IAH": "休斯敦",
+    "PDX": "波特兰", "SAN": "圣迭戈", "AUS": "奥斯汀", "BNA": "纳什维尔",
+    "RDU": "罗利", "PHL": "费城", "CLE": "克利夫兰", "PIT": "匹兹堡",
+    "FRA": "法兰克福", "MUC": "慕尼黑", "BER": "柏林", "DUS": "杜塞尔多夫",
+    "HAM": "汉堡", "STR": "斯图加特", "TXL": "柏林", "AMS": "阿姆斯特丹",
+    "LHR": "伦敦", "MAN": "曼彻斯特", "LCY": "伦敦", "EDI": "爱丁堡",
+    "CDG": "巴黎", "MRS": "马赛", "ORY": "巴黎", "DXB": "迪拜", "AUH": "阿布扎比",
+    "SYD": "悉尼", "MEL": "墨尔本", "BNE": "布里斯班", "PER": "珀斯",
+    "BOM": "孟买", "DEL": "新德里", "MAA": "金奈", "BLR": "班加罗尔", "HYD": "海得拉巴",
+    "GRU": "圣保罗", "GIG": "里约热内卢", "YYZ": "多伦多", "YVR": "温哥华", "YUL": "蒙特利尔",
+    "ARN": "斯德哥尔摩", "MXP": "米兰", "FCO": "罗马", "MAD": "马德里", "BCN": "巴塞罗那",
+    "WAW": "华沙", "VIE": "维也纳", "ZRH": "苏黎世", "GVA": "日内瓦", "CPH": "哥本哈根",
+    "HEL": "赫尔辛基", "OSL": "奥斯陆", "IST": "伊斯坦布尔", "LIS": "里斯本",
+    "PRG": "布拉格", "BUD": "布达佩斯", "ATH": "雅典", "TLV": "特拉维夫",
+    "BKK": "曼谷", "KUL": "吉隆坡", "CGK": "雅加达", "MNL": "马尼拉",
+    "SGN": "胡志明市", "HAN": "河内", "JNB": "约翰内斯堡", "CPT": "开普敦",
+    "EZE": "布宜诺斯艾利斯", "SCL": "圣地亚哥", "BOG": "波哥大", "MEX": "墨西哥城",
+    "LIM": "利马", "AKL": "奥克兰", "DME": "莫斯科", "LED": "圣彼得堡",
+    "DOH": "多哈", "BAH": "麦纳麦", "KWI": "科威特城", "RUH": "利雅得",
+    "JED": "吉达", "CAI": "开罗", "DUB": "都柏林", "BRU": "布鲁塞尔",
+    "LUX": "卢森堡", "OTP": "布加勒斯特", "SOF": "索菲亚", "BEG": "贝尔格莱德",
+}
+
+EN_REGION_NAMES = sorted([
+    ("washington dc", "华盛顿"), ("washington", "华盛顿"), ("los angeles", "洛杉矶"),
+    ("san jose", "圣何塞"), ("san francisco", "旧金山"), ("new york", "纽约"),
+    ("seattle", "西雅图"), ("chicago", "芝加哥"), ("newark", "纽瓦克"),
+    ("atlanta", "亚特兰大"), ("miami", "迈阿密"), ("dallas", "达拉斯"),
+    ("phoenix", "凤凰城"), ("denver", "丹佛"), ("boston", "波士顿"),
+    ("salt lake city", "盐湖城"), ("las vegas", "拉斯维加斯"),
+    ("minneapolis", "明尼阿波利斯"), ("detroit", "底特律"), ("charlotte", "夏洛特"),
+    ("houston", "休斯敦"), ("portland", "波特兰"), ("san diego", "圣迭戈"),
+    ("austin", "奥斯汀"), ("nashville", "纳什维尔"), ("raleigh", "罗利"),
+    ("philadelphia", "费城"), ("cleveland", "克利夫兰"), ("pittsburgh", "匹兹堡"),
+    ("tokyo", "东京"), ("osaka", "大阪"), ("fukuoka", "福冈"), ("okinawa", "冲绳"),
+    ("seoul", "首尔"), ("taipei", "台北"), ("kaohsiung", "高雄"),
+    ("frankfurt", "法兰克福"), ("munich", "慕尼黑"), ("berlin", "柏林"),
+    ("dusseldorf", "杜塞尔多夫"), ("hamburg", "汉堡"), ("stuttgart", "斯图加特"),
+    ("amsterdam", "阿姆斯特丹"), ("london", "伦敦"), ("manchester", "曼彻斯特"),
+    ("edinburgh", "爱丁堡"), ("paris", "巴黎"), ("marseille", "马赛"),
+    ("dubai", "迪拜"), ("abu dhabi", "阿布扎比"), ("sydney", "悉尼"),
+    ("melbourne", "墨尔本"), ("brisbane", "布里斯班"), ("perth", "珀斯"),
+], key=lambda item: -len(item[0]))
+
+CN_REGION_NAMES = sorted([
+    "华盛顿", "洛杉矶", "圣何塞", "旧金山", "西雅图", "达拉斯", "芝加哥", "纽约",
+    "纽瓦克", "亚特兰大", "迈阿密", "丹佛", "凤凰城", "波士顿", "盐湖城", "拉斯维加斯",
+    "堪萨斯城", "明尼阿波利斯", "底特律", "夏洛特", "休斯敦", "波特兰", "圣迭戈", "奥斯汀",
+    "纳什维尔", "罗利", "费城", "克利夫兰", "匹兹堡", "东京", "大阪", "福冈", "冲绳",
+    "首尔", "台北", "高雄", "法兰克福", "慕尼黑", "柏林", "杜塞尔多夫", "汉堡", "斯图加特",
+    "阿姆斯特丹", "伦敦", "曼彻斯特", "爱丁堡", "巴黎", "马赛", "迪拜", "阿布扎比",
+    "悉尼", "墨尔本", "布里斯班", "珀斯", "孟买", "新德里", "金奈", "班加罗尔", "海得拉巴",
+    "圣保罗", "里约热内卢", "多伦多", "温哥华", "蒙特利尔", "斯德哥尔摩", "米兰", "罗马",
+    "马德里", "巴塞罗那", "华沙", "维也纳", "苏黎世", "日内瓦", "哥本哈根", "赫尔辛基", "奥斯陆",
+    "伊斯坦布尔", "里斯本", "布拉格", "布达佩斯", "雅典", "特拉维夫", "曼谷", "吉隆坡", "雅加达",
+    "马尼拉", "胡志明市", "河内", "约翰内斯堡", "开普敦", "布宜诺斯艾利斯", "圣地亚哥", "波哥大",
+    "墨西哥城", "利马", "奥克兰", "莫斯科", "圣彼得堡", "多哈", "利雅得", "都柏林", "布鲁塞尔",
+    "卢森堡", "布加勒斯特", "索菲亚", "贝尔格莱德",
+], key=len, reverse=True)
+
+
+def extract_region(remark: str) -> str:
+    """只从节点备注提取可识别的真实城市/地区，不使用来源名称或运营商名称。"""
+    if not remark:
+        return ""
+    text = unquote(remark).strip()
+    if not text:
+        return ""
+
+    # 中文城市名可直接识别，例如 US-华盛顿、美国|华盛顿。
+    for name in CN_REGION_NAMES:
+        if name in text:
+            return name
+
+    lowered = text.lower()
+    for name, region in EN_REGION_NAMES:
+        if re.search(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", lowered):
+            return region
+
+    # 常见三字母机场/城市代码，例如 US-IAD、JP-NRT。
+    for code, region in AIRPORT_REGIONS.items():
+        if re.search(r"(?<![A-Za-z0-9])" + re.escape(code) + r"(?![A-Za-z0-9])", text, re.I):
+            return region
+
+    # 明确的管道分隔字段允许直接提供地区名；过滤来源名、编号、测速和运营商字段。
+    ignored = re.compile(
+        r"^(?:[A-Z]{2,3}|(?:CMCC|CUCC|CTCC|CM|CU|CT)|移动|联通|电信|"
+        r"节点|优选|高速|直连|中转|落地|备用|主用|tiancheng\d*|proxifly|"
+        r"gslege|s5gy|kafemars|bestcf(?:_.*)?|\d+)$",
+        re.I,
+    )
+    parts = [part.strip().strip("[](){}【】") for part in re.split(r"[|｜]", text)]
+    for part in parts[1:]:
+        candidate = re.sub(r"^(?:地区|城市|location|region)\s*[:：=]\s*", "", part, flags=re.I).strip()
+        candidate = re.sub(r"\s+", " ", candidate)
+        if candidate and len(candidate) <= 20 and not ignored.fullmatch(candidate):
+            # 只接受显式字段中的中文地区名，或普通英文地名（避免把测速/节点备注误当地区）。
+            if re.search(r"[一-鿿]", candidate):
+                return candidate
+            if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,24}", candidate) and candidate.lower() not in {
+                "node", "default", "proxy", "fast", "best", "test", "unknown"
+            }:
+                for name, region in EN_REGION_NAMES:
+                    if candidate.lower() == name:
+                        return region
+    return ""
+
 TOKEN_RE = re.compile(
     r"(?:(?:socks5|socks4|https?)://)?"
     r"(?:"
@@ -267,10 +385,9 @@ class Entry:
     host: str
     port: str
     cc: str
-    tag: str = ""
+    region: str = ""
     is_isp: bool = False
     cc_confidence: int = 0  # 2=备注明确标注，1=来源国家分组，0=未知/CF
-    source_tag: bool = False
     source_priority: int = 0
 
 
@@ -628,18 +745,16 @@ def parse_record(
             return None
 
     cc, isp, is_isp, confidence = extract_meta(remark, default_cc)
-    tag = isp or (source_region if source_region else "")
-    is_source_tag = bool(source_region and not isp)
-    if tag:
-        tag = re.sub(r"\s+", "", tag)[:24]
+    # 地区只从节点自身备注提取；source_region 旧参数不再参与输出，
+    # 因为它代表来源名（如 tiancheng3），不是地理位置。
+    region = extract_region(remark)
     return Entry(
         host=host,
         port=port,
         cc=cc,
-        tag=tag,
+        region=region,
         is_isp=is_isp,
         cc_confidence=confidence,
-        source_tag=is_source_tag,
         source_priority=source_priority,
     )
 
@@ -769,17 +884,16 @@ class Collector:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _rank(item: Entry) -> Tuple[int, int, int, int, int, str, str]:
-        # 备注明确国家 > 国家分组默认值 > 未知；ISP 备注优先于来源名标签。
-        # 来源优先级用于解决同置信度冲突，使并发抓取结果保持确定性。
+    def _rank(item: Entry) -> Tuple[int, int, int, int, str, str]:
+        # 备注明确国家 > 国家分组默认值 > 未知；同等级时优先保留明确地区。
+        # 来源优先级用于解决冲突，使并发抓取结果保持确定性。
         return (
             item.cc_confidence,
             int(item.cc != "CF"),
+            int(bool(item.region)),
             int(item.is_isp),
-            int(not item.source_tag),
             -item.source_priority,
-            item.cc,
-            item.tag,
+            item.region,
         )
 
     def add(self, item: Entry) -> None:
@@ -793,9 +907,9 @@ class Collector:
         grouped: Dict[str, List[str]] = defaultdict(list)
         for item in self.best.values():
             line = f"{format_host(item.host)}:{item.port}#{item.cc}"
-            if item.tag:
-                # 输出格式统一为：IP:端口#国家代码|地区/来源标签
-                line += f"|{item.tag}"
+            if item.region:
+                # 输出格式：IP:端口#国家代码|地区；没有地区时只输出国家代码。
+                line += f"|{item.region}"
             grouped[item.cc].append(line)
         for rows in grouped.values():
             rows.sort(key=_line_sort_key)
@@ -887,12 +1001,10 @@ def run_job(job: Job, collector: Collector) -> JobResult:
             return JobResult(job.name, 0, "空响应或 HTML 页面")
         if job.is_subscription:
             payload = decode_subscription_payload(payload)
-        source_tag = job.name.split("/", 1)[0] if "/" in job.name else ""
         count = feed_text(
             payload,
             collector,
             default_cc=job.default_cc,
-            source_region=source_tag,
             default_port=job.default_port,
             source_priority=job.priority,
         )
@@ -961,10 +1073,10 @@ def self_check() -> None:
         ("trojan://password@example.com:443#JP-Tokyo", "example.com", "443", "JP", ""),
         ("socks5://user:pass@example.com:10808#HK-SOCKS", "example.com", "10808", "HK", ""),
     ]
-    for raw, host, port, cc, tag in cases:
+    for raw, host, port, cc, _legacy_tag in cases:
         got = parse_record(raw)
         assert got is not None, raw
-        assert (got.host, got.port, got.cc, got.tag) == (host, port, cc, tag), (raw, got)
+        assert (got.host, got.port, got.cc) == (host, port, cc), (raw, got)
 
     assert parse_record("104.17.164.774") is None
     assert parse_record("127.0.0.1:443") is None
@@ -1026,16 +1138,26 @@ proxy-groups:
     sub_jobs = [job for job in build_jobs() if job.is_subscription]
     assert len(sub_jobs) == sum(1 for value in SOURCES.values() if value.lower().startswith("sub://"))
 
-    # 输出格式必须为 IP:端口#国家代码|地区/来源标签。
+    # 输出仅包含真实地区；来源名和运营商名均不得冒充地区。
     output_check = Collector()
-    tagged = parse_record(
+    no_region = parse_record(
         "2.27.109.62:443", default_cc="HK", source_region="tiancheng3"
     )
-    assert tagged is not None
-    output_check.add(tagged)
-    assert output_check.lines_by_cc()["HK"] == [
-        "2.27.109.62:443#HK|tiancheng3"
-    ]
+    assert no_region is not None
+    output_check.add(no_region)
+    assert output_check.lines_by_cc()["HK"] == ["2.27.109.62:443#HK"]
+
+    washington = parse_record("2.27.109.62:443#US-IAD")
+    assert washington and washington.cc == "US" and washington.region == "华盛顿"
+    explicit_washington = parse_record("2.27.109.62:443#US|华盛顿")
+    assert explicit_washington and explicit_washington.region == "华盛顿"
+    tokyo = parse_record("2.27.109.62:443#JP-Tokyo")
+    assert tokyo and tokyo.cc == "JP" and tokyo.region == "东京"
+    no_fake_region = parse_record("2.27.109.62:443#US 美国节点 | 01")
+    assert no_fake_region and no_fake_region.region == ""
+    output_check = Collector()
+    output_check.add(washington)
+    assert output_check.lines_by_cc()["US"] == ["2.27.109.62:443#US|华盛顿"]
 
 
 # ============================================================
