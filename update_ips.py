@@ -2,16 +2,16 @@
 # -*- coding: utf-8 -*-
 """聚合公开优选 IP / 域名，去重后按国家输出。
 
-链接规则：
-- 普通 URL 直接抓取。URL 上的 ?port=8443 只在「这一行自己没写端口」时生效，不覆盖已有端口。
-- 不以 http:// 或 https:// 开头的值，当成要直接写入的域名或 IP。
-- 分组源用 {cc} 占位，文件名大小写用 cc / CC 区分。
+输出格式：
+- IP地址:端口#国家代码|地区（无地区时为 IP地址:端口#国家代码）
 """
 
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
+import tempfile
 import threading
 import time
 import urllib.request
@@ -24,7 +24,6 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 # 配置
 # ============================================================
 
-# 普通源。?port= 是本地默认端口，请求前会去掉。
 SOURCES: Dict[str, str] = {
     "cfyes": "https://bestcf.pages.dev/cfyes/ipv6.txt",
     "IPDB": "https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/BestCF/bestcfv6.txt",
@@ -32,10 +31,10 @@ SOURCES: Dict[str, str] = {
     "joname1": "https://raw.githubusercontent.com/joname1/BestCFip/refs/heads/main/ipv6.txt",
     "nirevil": "https://bestcf.pages.dev/nirevil/ipv6.txt",
     "bestcf_cmliu": "https://bestcf.pages.dev/cmliu/all.txt",
-    "bestcf_vps789_top300": "https://bestcf.pages.dev/vps789/top300.txt",
-    #域名
+    "bestcf_vps789_top100": "https://bestcf.pages.dev/vps789/top100.txt",
+    # 域名
     "域名": "https://bestcf.pages.dev/domain/all.txt",
-    #订阅
+    # 订阅（默认跳过，防止污染 IP/域名列表）
     "CM": "sub://sub.cmliussss.net",
     "Mia": "sub://sub.mia.xx.kg",
     "Moist_R": "sub://owo.o00o.ooo",
@@ -45,11 +44,10 @@ SOURCES: Dict[str, str] = {
     "Kristi": "sub://sub.mot.cloudns.biz",
     "周润发": "sub://zrf.zrf.me",
     "DanFeng": "sub://sub.danfeng.eu.org",
-    #WARP
+    # WARP
     "核心段": "https://warp-masque-bestip.pages.dev/?ips=50&level=p0&port=random",
 }
 
-# 模板, 国家码, 路径里用小写还是大写
 GROUPED_SOURCES = [
     (
         "proxifly",
@@ -130,7 +128,6 @@ CC_SET = set(
     """.split()
 )
 
-# CT/CU/CM 在这些列表里是运营商，不是国家。CU/CM 不放进 CC_SET。
 ISP_PREFIX = (
     ("CMCC", "移动"),
     ("CUCC", "联通"),
@@ -215,6 +212,12 @@ DOMAIN_RE = re.compile(
 )
 
 Entry = Tuple[str, str, str, str, bool]  # host, port, cc, region, is_isp
+Job = Tuple[str, str, str, str, str]  # kind, name, url_or_inline, default_cc, port
+
+
+def norm_cc(code: str) -> str:
+    code = code.strip().upper()
+    return "GB" if code == "UK" else code
 
 
 def log(msg: str) -> None:
@@ -236,9 +239,15 @@ def split_url_port(url: str) -> Tuple[str, str]:
 
 def fetch(url: str) -> str:
     last_err: Optional[BaseException] = None
-    for _ in range(2):
+    for attempt in range(2):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "text/plain,*/*;q=0.8",
+                },
+            )
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
                 raw = resp.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
@@ -248,18 +257,11 @@ def fetch(url: str) -> str:
             if "<html" in head or "<!doctype" in head:
                 return ""
             return text
-        except Exception as exc:  # noqa: BLE001 - 网络失败要吃掉并重试
+        except Exception as exc:  # noqa: BLE001
             last_err = exc
-            time.sleep(0.4)
+            if attempt == 0:
+                time.sleep(0.4)
     raise RuntimeError(str(last_err) if last_err else "fetch failed")
-
-
-def is_public_ip(host: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return bool(ip.is_global)
 
 
 def valid_domain(host: str) -> bool:
@@ -278,9 +280,7 @@ def canonical_host(host: str) -> Optional[str]:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        if valid_domain(host):
-            return host
-        return None
+        return host if valid_domain(host) else None
     if not ip.is_global:
         return None
     if isinstance(ip, ipaddress.IPv6Address):
@@ -293,9 +293,7 @@ def format_host(host: str) -> str:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return host
-    if isinstance(ip, ipaddress.IPv6Address):
-        return f"[{ip.compressed.lower()}]"
-    return str(ip)
+    return f"[{ip.compressed.lower()}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
 
 
 def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
@@ -306,15 +304,13 @@ def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
         token = re.split(r"[\s|/]+", remark, maxsplit=1)[0]
         upper = token.upper()
         for prefix, name in ISP_PREFIX:
-            if upper == prefix or upper.startswith(prefix + "-") or upper.startswith(prefix + "_"):
+            if upper == prefix or upper.startswith((prefix + "-", prefix + "_")):
                 isp = name
                 break
         if not isp:
             match = re.match(r"^([A-Za-z]{2})(?:$|[^A-Za-z])", token)
             if match:
-                cand = match.group(1).upper()
-                if cand == "UK":
-                    cand = "GB"
+                cand = norm_cc(match.group(1))
                 if cand in CC_SET:
                     cc = cand
         if not cc and not isp:
@@ -334,7 +330,7 @@ def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
                     break
         if not cc and not isp:
             for match in re.finditer(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])", remark):
-                cand = "GB" if match.group(1) == "UK" else match.group(1)
+                cand = norm_cc(match.group(1))
                 if cand in CC_SET:
                     cc = cand
                     break
@@ -348,11 +344,8 @@ def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
                 if word in remark:
                     isp = name
                     break
-    if not cc:
-        cc = (default_cc or "CF").upper()
-    if cc == "UK":
-        cc = "GB"
-    return cc, isp, bool(isp)
+    final_cc = cc or (norm_cc(default_cc) if default_cc else "CF")
+    return norm_cc(final_cc), isp, bool(isp)
 
 
 def split_endpoint(line: str) -> Tuple[str, str, str]:
@@ -382,22 +375,15 @@ def parse_record(
     source_region: str = "",
 ) -> Optional[Entry]:
     line = line.strip()
-    if not line or line.startswith("#") or line.startswith("//") or line.startswith("<"):
+    if not line or line.startswith(("#", "//", "<")):
         return None
     host_raw, port_raw, remark = split_endpoint(line)
     host = canonical_host(host_raw)
     if not host:
         return None
-    if port_raw:
-        if not port_raw.isdigit():
-            return None
-        port = str(int(port_raw))
-        if port not in ALLOWED_PORTS:
-            return None
-    else:
-        port = default_port or DEFAULT_PORT
-        if port not in ALLOWED_PORTS:
-            return None
+    port = str(int(port_raw)) if port_raw.isdigit() else (default_port or DEFAULT_PORT)
+    if port not in ALLOWED_PORTS:
+        return None
     cc, region, is_isp = extract_meta(remark, default_cc)
     if not region and source_region:
         region = source_region
@@ -432,42 +418,16 @@ def iter_records(text: str) -> Iterable[str]:
             yield line
 
 
-class Collector:
-    def __init__(self) -> None:
-        self.best: Dict[Tuple[str, str], Entry] = {}
-        self._lock = threading.Lock()
-
-    def add(self, item: Entry) -> None:
-        host, port, cc, region, is_isp = item
-        key = (host.lower(), port)
-        with self._lock:
-            old = self.best.get(key)
-            if old is None or _better(old, item):
-                self.best[key] = item
-
-    def lines_by_cc(self) -> Dict[str, List[str]]:
-        grouped: Dict[str, List[str]] = defaultdict(list)
-        for host, port, cc, region, _is_isp in self.best.values():
-            line = f"{format_host(host)}:{port}#{cc}"
-            if region:
-                line += f"-{region}"
-            grouped[cc].append(line)
-        for cc, rows in grouped.items():
-            rows.sort(key=_line_sort_key)
-        return grouped
-
-
 def _better(old: Entry, new: Entry) -> bool:
     _oh, _op, old_cc, old_region, old_isp = old
-    _nh, _np, new_cc, _new_region, new_isp = new
+    _nh, _np, new_cc, new_region, new_isp = new
     old_spec = old_cc != "CF"
     new_spec = new_cc != "CF"
     if new_spec != old_spec:
         return new_spec
     if new_isp != old_isp:
         return new_isp
-    # 同一国家时，去掉纯来源名标签，保留更干净的一行
-    if old_spec and new_spec and old_cc == new_cc and old_region and not _new_region and not old_isp:
+    if old_spec and new_spec and old_cc == new_cc and old_region and not new_region and not old_isp:
         return True
     return False
 
@@ -483,6 +443,31 @@ def _line_sort_key(line: str) -> tuple:
         return (0 if ip.version == 4 else 1, ip.packed, int(port))
     except ValueError:
         return (2, host.lower().encode(), int(port))
+
+
+class Collector:
+    def __init__(self) -> None:
+        self.best: Dict[Tuple[str, str], Entry] = {}
+        self._lock = threading.Lock()
+
+    def add(self, item: Entry) -> None:
+        host, port, _cc, _region, _is_isp = item
+        key = (host.lower(), port)
+        with self._lock:
+            old = self.best.get(key)
+            if old is None or _better(old, item):
+                self.best[key] = item
+
+    def lines_by_cc(self) -> Dict[str, List[str]]:
+        grouped: Dict[str, List[str]] = defaultdict(list)
+        for host, port, cc, region, _is_isp in self.best.values():
+            line = f"{format_host(host)}:{port}#{cc}"
+            if region:
+                line += f"|{region}"
+            grouped[cc].append(line)
+        for rows in grouped.values():
+            rows.sort(key=_line_sort_key)
+        return grouped
 
 
 def feed_text(
@@ -507,36 +492,36 @@ def feed_text(
     return count
 
 
-Job = Tuple[str, str, str, str, str]  # name, url or "", inline, default_cc, port
-
-
 def build_jobs() -> List[Job]:
     jobs: List[Job] = []
     seen_url = set()
     for name, raw in SOURCES.items():
+        if raw.startswith("sub://"):
+            continue
         if raw.startswith(("http://", "https://")):
             url, port = split_url_port(raw)
             if url in seen_url:
                 continue
             seen_url.add(url)
-            jobs.append((name, url, "", "", port))
+            jobs.append(("url", name, url, "", port))
         else:
-            jobs.append((name, "", raw, "", DEFAULT_PORT))
+            jobs.append(("inline", name, raw, "", DEFAULT_PORT))
     for name, template, countries, upper in GROUPED_SOURCES:
         for cc in countries:
-            path_cc = cc.upper() if upper else cc.lower()
+            code = norm_cc(cc)
+            path_cc = code.upper() if upper else code.lower()
             url = template.format(cc=path_cc)
             if url in seen_url:
                 continue
             seen_url.add(url)
-            jobs.append((f"{name}/{cc.upper()}", url, "", cc.upper(), ""))
+            jobs.append(("url", f"{name}/{code}", url, code, ""))
     return jobs
 
 
 def run_job(job: Job, collector: Collector) -> Tuple[str, int, str]:
-    name, url, inline, default_cc, port = job
+    kind, name, payload, default_cc, port = job
     try:
-        text = inline if not url else fetch(url)
+        text = payload if kind == "inline" else fetch(payload)
     except Exception as exc:  # noqa: BLE001
         return name, 0, str(exc)
     if not text:
@@ -568,8 +553,18 @@ def write_output(collector: Collector) -> List[str]:
     for cc in sorted(grouped):
         if cc not in ORDER:
             emit(cc)
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + ("\n" if lines else ""))
+
+    content = "\n".join(lines) + ("\n" if lines else "")
+    out_dir = os.path.dirname(os.path.abspath(OUTPUT_FILE)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".best_ips_", suffix=".tmp", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_path, OUTPUT_FILE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
     return lines
 
 
@@ -612,7 +607,7 @@ def main() -> None:
     stats: Dict[str, Tuple[int, str]] = {}
     log(f"[开始] {len(jobs)} 个源，并发 {WORKERS}")
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(run_job, job, collector): job[0] for job in jobs}
+        futures = {pool.submit(run_job, job, collector): job[1] for job in jobs}
         for future in as_completed(futures):
             name, count, err = future.result()
             stats[name] = (count, err)
