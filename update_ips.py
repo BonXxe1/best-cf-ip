@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""聚合公开优选 IP / 域名，去重后按国家输出。
+"""聚合公开优选 IP / 域名及订阅节点，去重后按国家输出。
 
-输出格式：
-- IP地址:端口#国家代码|地区（无地区时为 IP地址:端口#国家代码）
+优化重点：
+- 普通 HTTP(S) 来源直接抓取；URL 查询参数中的合法 ?port= 仅作为默认端口。
+- sub:// 来源按 HTTPS 订阅地址抓取，支持明文列表及常见 Base64 订阅。
+- 支持 IP、域名、socks/http、VLESS、VMess、Trojan、SS、Hysteria 等常见节点 URI。
+- 仅收录公网 IP / 合法域名，端口仍受 ALLOWED_PORTS 白名单约束。
+- 多线程抓取、确定性去重、失败重试、原子写入和空结果保护。
+
+仅使用 Python 标准库，建议 Python 3.9+。
 """
 
 from __future__ import annotations
 
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import base64
+import binascii
 import ipaddress
+import json
 import os
 import re
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
 
 # ============================================================
 # 配置
 # ============================================================
 
+# 普通源。?port= 是本地默认端口，请求前会去掉。
 SOURCES: Dict[str, str] = {
     "cfyes": "https://bestcf.pages.dev/cfyes/ipv6.txt",
     "IPDB": "https://raw.githubusercontent.com/ymyuuu/IPDB/refs/heads/main/BestCF/bestcfv6.txt",
@@ -32,9 +46,9 @@ SOURCES: Dict[str, str] = {
     "nirevil": "https://bestcf.pages.dev/nirevil/ipv6.txt",
     "bestcf_cmliu": "https://bestcf.pages.dev/cmliu/all.txt",
     "bestcf_vps789_top100": "https://bestcf.pages.dev/vps789/top100.txt",
-    # 域名
+    #域名
     "域名": "https://bestcf.pages.dev/domain/all.txt",
-    # 订阅（默认跳过，防止污染 IP/域名列表）
+    #订阅
     "CM": "sub://sub.cmliussss.net",
     "Mia": "sub://sub.mia.xx.kg",
     "Moist_R": "sub://owo.o00o.ooo",
@@ -44,10 +58,11 @@ SOURCES: Dict[str, str] = {
     "Kristi": "sub://sub.mot.cloudns.biz",
     "周润发": "sub://zrf.zrf.me",
     "DanFeng": "sub://sub.danfeng.eu.org",
-    # WARP
+    #WARP
     "核心段": "https://warp-masque-bestip.pages.dev/?ips=50&level=p0&port=random",
 }
 
+# 模板, 国家码, 路径里用小写还是大写
 GROUPED_SOURCES = [
     (
         "proxifly",
@@ -128,6 +143,7 @@ CC_SET = set(
     """.split()
 )
 
+# CT/CU/CM 在这些列表里是运营商，不是国家。CU/CM 不放进 CC_SET。
 ISP_PREFIX = (
     ("CMCC", "移动"),
     ("CUCC", "联通"),
@@ -211,66 +227,191 @@ DOMAIN_RE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}"
 )
 
-Entry = Tuple[str, str, str, str, bool]  # host, port, cc, region, is_isp
-Job = Tuple[str, str, str, str, str]  # kind, name, url_or_inline, default_cc, port
+# ============================================================
+# 解析与抓取
+# ============================================================
+
+PROXY_URI_SCHEMES = {
+    "socks5", "socks4", "http", "https", "vless", "vmess",
+    "trojan", "ss", "hysteria", "hysteria2", "tuic",
+}
+PROXY_URI_RE = re.compile(r"^(?:" + "|".join(sorted(PROXY_URI_SCHEMES)) + r")://", re.I)
+SCHEME_RE = re.compile(r"^(?:socks5|socks4|https?)://", re.I)
+DOMAIN_RE = re.compile(
+    r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z]{2,63}"
+)
+TOKEN_RE = re.compile(
+    r"(?:(?:socks5|socks4|https?)://)?"
+    r"(?:\[[0-9A-Fa-f:]+\]|(?:\d{1,3}\.){3}\d{1,3}|"
+    r"(?:[0-9A-Fa-f]{1,4}:){2,7}[0-9A-Fa-f:]*|"
+    r"(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,63})"
+    r"(?::\d{1,5})?(?:#[^\s]+)?",
+    re.I,
+)
 
 
-def norm_cc(code: str) -> str:
-    code = code.strip().upper()
-    return "GB" if code == "UK" else code
+@dataclass(frozen=True)
+class Job:
+    name: str
+    url: str = ""
+    inline: str = ""
+    default_cc: str = ""
+    default_port: str = ""
+    is_subscription: bool = False
+    priority: int = 0
 
 
-def log(msg: str) -> None:
-    print(msg, flush=True)
+@dataclass(frozen=True)
+class Entry:
+    host: str
+    port: str
+    cc: str
+    tag: str = ""
+    is_isp: bool = False
+    cc_confidence: int = 0  # 2=备注明确标注，1=来源国家分组，0=未知/CF
+    source_tag: bool = False
+    source_priority: int = 0
+
+
+@dataclass(frozen=True)
+class JobResult:
+    name: str
+    count: int
+    error: str = ""
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
 
 
 def split_url_port(url: str) -> Tuple[str, str]:
+    """移除 URL 上合法的 port 参数，同时尽量保留原始 query 编码。"""
     parts = urlsplit(url)
-    port = ""
-    kept = []
-    for key, value in parse_qsl(parts.query, keep_blank_values=True):
-        if key == "port" and value in ALLOWED_PORTS:
-            port = value
+    default_port = ""
+    kept: List[str] = []
+    for segment in parts.query.split("&") if parts.query else []:
+        key, sep, value = segment.partition("=")
+        decoded_key = unquote_plus(key)
+        decoded_value = unquote_plus(value) if sep else ""
+        if decoded_key == "port" and decoded_value in ALLOWED_PORTS:
+            default_port = decoded_value
         else:
-            kept.append((key, value))
-    clean = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
-    return clean, port
+            kept.append(segment)
+    clean_query = "&".join(kept)
+    clean_url = urlunsplit((parts.scheme, parts.netloc, parts.path, clean_query, ""))
+    return clean_url, default_port
+
+
+def normalize_subscription_url(raw: str) -> str:
+    """sub:// 是配置中的订阅标记，实际通过 HTTPS 请求对应主机。"""
+    if raw.lower().startswith("sub://"):
+        return "https://" + raw[6:].lstrip("/")
+    return raw
 
 
 def fetch(url: str) -> str:
-    last_err: Optional[BaseException] = None
-    for attempt in range(2):
+    """带有限重试和大小保护的 HTTP 抓取。超限时失败，不静默截断。"""
+    last_error: Optional[BaseException] = None
+    for attempt in range(3):
         try:
-            req = urllib.request.Request(
+            request = urllib.request.Request(
                 url,
                 headers={
-                    "User-Agent": "Mozilla/5.0",
-                    "Accept": "text/plain,*/*;q=0.8",
+                    "User-Agent": "Mozilla/5.0 (compatible; BestIPCollector/2.0)",
+                    "Accept": "text/plain, text/*, application/json, */*;q=0.8",
+                    "Cache-Control": "no-cache",
                 },
             )
-            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
-                raw = resp.read(MAX_BYTES + 1)
+            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
+                content_type = response.headers.get("Content-Type", "").lower()
+                raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
-                raw = raw[:MAX_BYTES]
-            text = raw.decode("utf-8", errors="ignore").lstrip("\ufeff")
-            head = text[:240].lower()
-            if "<html" in head or "<!doctype" in head:
+                raise ValueError(f"响应超过大小限制 {MAX_BYTES:,} bytes")
+            text = raw.decode("utf-8-sig", errors="replace")
+            head = text[:512].lstrip().lower()
+            if "text/html" in content_type or "<!doctype html" in head or "<html" in head:
                 return ""
             return text
-        except Exception as exc:  # noqa: BLE001
-            last_err = exc
-            if attempt == 0:
-                time.sleep(0.4)
-    raise RuntimeError(str(last_err) if last_err else "fetch failed")
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            # 典型客户端错误无需重复请求；限流和服务端错误允许重试。
+            if 400 <= exc.code < 500 and exc.code != 429:
+                break
+        except ValueError as exc:  # 响应超限等确定性错误无需重试
+            last_error = exc
+            break
+        except Exception as exc:  # 网络错误、超时、响应异常
+            last_error = exc
+        if attempt < 2:
+            time.sleep(0.5 * (2 ** attempt))
+    raise RuntimeError(str(last_error) if last_error else "fetch failed")
+
+
+def _decode_b64(value: str) -> Optional[bytes]:
+    value = re.sub(r"\s+", "", value).strip()
+    if not value or not re.fullmatch(r"[A-Za-z0-9_+/=-]+", value):
+        return None
+    value += "=" * ((4 - len(value) % 4) % 4)
+    try:
+        return base64.b64decode(value, altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def decode_subscription_payload(text: str) -> str:
+    """识别常见 Base64 订阅；普通明文列表保持原样。"""
+    stripped = text.strip().lstrip("\ufeff")
+    if not stripped:
+        return ""
+    # 明文订阅/节点列表已经可解析，不做 Base64 猜测。
+    if PROXY_URI_RE.search(stripped) or re.search(
+        r"(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\]|(?:[\w-]+\.)+[a-z]{2,63}[:#]",
+        stripped,
+        re.I,
+    ):
+        return stripped
+    # 订阅常见为单行或多行 Base64；仅在解码后像文本且含节点标识时采用。
+    compact = re.sub(r"\s+", "", stripped)
+    if len(compact) < 24:
+        return stripped
+    decoded = _decode_b64(compact)
+    if not decoded:
+        return stripped
+    try:
+        candidate = decoded.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return stripped
+    if not candidate:
+        return stripped
+    printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in candidate) / len(candidate)
+    has_markers = bool(
+        PROXY_URI_RE.search(candidate)
+        or re.search(r"(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-f:]+\]|(?:[\w-]+\.)+[a-z]{2,63}[:#]", candidate, re.I)
+        or re.search(r"(?:server|server_port|address|add|port)\s*[:=]", candidate, re.I)
+    )
+    return candidate if printable >= 0.90 and has_markers else stripped
+
+
+def is_public_ip(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
 
 
 def valid_domain(host: str) -> bool:
-    if len(host) > 253 or ".." in host or host.startswith("-"):
+    if not host or len(host) > 253 or ".." in host:
+        return False
+    if host.startswith(".") or host.endswith("."):
         return False
     lowered = host.lower()
     if "updated" in lowered or lowered.startswith(("ipv4.", "ipv6.")):
         return False
-    return bool(DOMAIN_RE.fullmatch(host))
+    if not DOMAIN_RE.fullmatch(host):
+        return False
+    return all(1 <= len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
+               for label in host.split("."))
 
 
 def canonical_host(host: str) -> Optional[str]:
@@ -280,7 +421,7 @@ def canonical_host(host: str) -> Optional[str]:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return host if valid_domain(host) else None
+        return host.lower() if valid_domain(host) else None
     if not ip.is_global:
         return None
     if isinstance(ip, ipaddress.IPv6Address):
@@ -292,11 +433,14 @@ def format_host(host: str) -> str:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return host
-    return f"[{ip.compressed.lower()}]" if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+        return host.lower()
+    if isinstance(ip, ipaddress.IPv6Address):
+        return f"[{ip.compressed.lower()}]"
+    return str(ip)
 
 
-def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
+def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool, int]:
+    """返回国家码、运营商标签、是否运营商标签、国家判断置信等级。"""
     remark = remark.strip()
     isp = ""
     cc = ""
@@ -304,48 +448,114 @@ def extract_meta(remark: str, default_cc: str) -> Tuple[str, str, bool]:
         token = re.split(r"[\s|/]+", remark, maxsplit=1)[0]
         upper = token.upper()
         for prefix, name in ISP_PREFIX:
-            if upper == prefix or upper.startswith((prefix + "-", prefix + "_")):
+            if upper == prefix or upper.startswith(prefix + "-") or upper.startswith(prefix + "_"):
                 isp = name
                 break
+
         if not isp:
             match = re.match(r"^([A-Za-z]{2})(?:$|[^A-Za-z])", token)
             if match:
-                cand = norm_cc(match.group(1))
-                if cand in CC_SET:
-                    cc = cand
+                candidate = match.group(1).upper()
+                candidate = "GB" if candidate == "UK" else candidate
+                if candidate in CC_SET:
+                    cc = candidate
+
         if not cc and not isp:
             match = re.match(r"^([A-Za-z]{3})", token)
             if match and match.group(1).upper() in COLO:
                 cc = COLO[match.group(1).upper()]
+
         if not cc and not isp:
-            head = remark.lower()
+            lowered = remark.lower()
             for name, code in EN_NAMES:
-                if head.startswith(name):
+                if lowered.startswith(name):
                     cc = code
                     break
+
         if not cc:
             for name, code in CN_NAMES:
                 if name in remark:
                     cc = code
                     break
+
         if not cc and not isp:
             for match in re.finditer(r"(?<![A-Za-z])([A-Z]{2})(?![A-Za-z])", remark):
-                cand = norm_cc(match.group(1))
-                if cand in CC_SET:
-                    cc = cand
+                candidate = "GB" if match.group(1) == "UK" else match.group(1)
+                if candidate in CC_SET:
+                    cc = candidate
                     break
+
         if not cc and not isp:
             for match in re.finditer(r"(?<![A-Za-z])([A-Z]{3})(?![A-Za-z0-9])", remark):
                 if match.group(1) in COLO:
                     cc = COLO[match.group(1)]
                     break
+
         if not isp:
             for word, name in (("电信", "电信"), ("联通", "联通"), ("移动", "移动")):
                 if word in remark:
                     isp = name
                     break
-    final_cc = cc or (norm_cc(default_cc) if default_cc else "CF")
-    return norm_cc(final_cc), isp, bool(isp)
+
+    if cc:
+        return cc, isp, bool(isp), 2
+    fallback = (default_cc or "CF").upper()
+    if fallback == "UK":
+        fallback = "GB"
+    return fallback, isp, bool(isp), 1 if default_cc else 0
+
+
+def _parse_proxy_uri(line: str, default_port: str) -> Optional[Tuple[str, str, str]]:
+    """解析常见代理 URI，返回 host、port、remark；无法识别时返回 None。"""
+    if not PROXY_URI_RE.match(line):
+        return None
+    scheme = line.split(":", 1)[0].lower()
+    remark = unquote(urlsplit(line).fragment or "").strip()
+
+    if scheme == "vmess":
+        payload = line[len("vmess://"):].split("#", 1)[0]
+        decoded = _decode_b64(payload)
+        if not decoded:
+            return None
+        try:
+            data = json.loads(decoded.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        host = str(data.get("add") or data.get("address") or data.get("server") or "")
+        port = str(data.get("port") or default_port)
+        remark = remark or str(data.get("ps") or data.get("name") or "")
+        return host, port, remark
+
+    if scheme == "ss":
+        parsed = urlsplit(line)
+        # SIP002: method:password@host:port；旧格式常把整段 authority 做 Base64。
+        if "@" not in parsed.netloc:
+            decoded = _decode_b64(parsed.netloc.split(":", 1)[0])
+            if decoded:
+                try:
+                    decoded_text = decoded.decode("utf-8")
+                    authority = decoded_text.rsplit("@", 1)[-1]
+                    parsed_authority = urlsplit("ss://" + authority)
+                    if parsed_authority.hostname:
+                        host = parsed_authority.hostname
+                        port = str(parsed_authority.port or default_port)
+                        return host, port, remark
+                except (UnicodeDecodeError, ValueError):
+                    pass
+        try:
+            if parsed.hostname:
+                return parsed.hostname, str(parsed.port or default_port), remark
+        except ValueError:
+            return None
+        return None
+
+    try:
+        parsed = urlsplit(line)
+        if not parsed.hostname:
+            return None
+        return parsed.hostname, str(parsed.port or default_port), remark
+    except ValueError:
+        return None
 
 
 def split_endpoint(line: str) -> Tuple[str, str, str]:
@@ -355,16 +565,30 @@ def split_endpoint(line: str) -> Tuple[str, str, str]:
         body, remark = body.split("#", 1)
     body = body.strip()
     remark = remark.strip()
-    if body.startswith("[") and "]" in body:
+
+    if body.startswith("["):
+        if "]" not in body:
+            return "", "", remark
         host, rest = body[1:].split("]", 1)
+        if rest and not rest.startswith(":"):
+            return "", "", remark
         port = rest[1:] if rest.startswith(":") else ""
         return host, port, remark
+
+    # 完整 IPv6 地址必须先按地址解析，避免把末段误识别为端口。
+    try:
+        ipaddress.IPv6Address(body)
+        return body, "", remark
+    except ValueError:
+        pass
+
     if body.count(":") >= 2:
         return body, "", remark
     if ":" in body:
         host, port = body.rsplit(":", 1)
         if port.isdigit():
             return host, port, remark
+        return "", "", remark
     return body, "", remark
 
 
@@ -373,30 +597,146 @@ def parse_record(
     default_port: str = DEFAULT_PORT,
     default_cc: str = "",
     source_region: str = "",
+    source_priority: int = 0,
 ) -> Optional[Entry]:
-    line = line.strip()
-    if not line or line.startswith(("#", "//", "<")):
+    line = line.strip().lstrip("\ufeff")
+    if not line or line.startswith(("#", "//", "<", "!")):
         return None
-    host_raw, port_raw, remark = split_endpoint(line)
+
+    uri_data = _parse_proxy_uri(line, default_port or DEFAULT_PORT)
+    if uri_data:
+        host_raw, port_raw, remark = uri_data
+    else:
+        host_raw, port_raw, remark = split_endpoint(line)
+
     host = canonical_host(host_raw)
     if not host:
         return None
-    port = str(int(port_raw)) if port_raw.isdigit() else (default_port or DEFAULT_PORT)
-    if port not in ALLOWED_PORTS:
-        return None
-    cc, region, is_isp = extract_meta(remark, default_cc)
-    if not region and source_region:
-        region = source_region
-    if region:
-        region = re.sub(r"\s+", "", region)[:16]
-    return host, port, cc, region, is_isp
+
+    if port_raw:
+        if not port_raw.isdigit():
+            return None
+        try:
+            port = str(int(port_raw))
+        except ValueError:
+            return None
+        if port not in ALLOWED_PORTS:
+            return None
+    else:
+        port = default_port or DEFAULT_PORT
+        if port not in ALLOWED_PORTS:
+            return None
+
+    cc, isp, is_isp, confidence = extract_meta(remark, default_cc)
+    tag = isp or (source_region if source_region else "")
+    is_source_tag = bool(source_region and not isp)
+    if tag:
+        tag = re.sub(r"\s+", "", tag)[:24]
+    return Entry(
+        host=host,
+        port=port,
+        cc=cc,
+        tag=tag,
+        is_isp=is_isp,
+        cc_confidence=confidence,
+        source_tag=is_source_tag,
+        source_priority=source_priority,
+    )
+
+
+def _scalar(value: str) -> str:
+    value = value.strip().rstrip(",")
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    return value
+
+
+def _structured_records(text: str) -> List[str]:
+    """抽取常见 Clash/Mihomo YAML、Sing-box/JSON 中的 server + port。"""
+    records: List[str] = []
+    stripped = text.strip()
+
+    # JSON: 递归查找 server/address/add 与 port/server_port。
+    if stripped.startswith(("{", "[")):
+        try:
+            root = json.loads(stripped)
+        except json.JSONDecodeError:
+            root = None
+
+        def walk(value: object) -> None:
+            if isinstance(value, dict):
+                host = next((value.get(key) for key in ("server", "address", "add", "hostname") if value.get(key)), None)
+                port = next((value.get(key) for key in ("server_port", "port") if value.get(key) is not None), None)
+                name = next((value.get(key) for key in ("name", "tag", "ps", "remarks") if value.get(key)), "")
+                if isinstance(host, str) and port is not None and str(port).isdigit():
+                    rendered_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+                    records.append(f"{rendered_host}:{port}" + (f"#{name}" if name else ""))
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child)
+
+        if root is not None:
+            walk(root)
+            if records:
+                return records
+
+    # Clash/Mihomo YAML: 仅读取 proxies: 下的条目，不把 proxy-groups 当节点。
+    in_proxies = False
+    current: Dict[str, str] = {}
+
+    def flush_yaml_item() -> None:
+        host = current.get("server") or current.get("address")
+        port = current.get("port") or current.get("server-port")
+        name = current.get("name") or current.get("tag") or ""
+        if host and port and port.isdigit():
+            rendered_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            records.append(f"{rendered_host}:{port}" + (f"#{name}" if name else ""))
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if re.match(r"^\s*proxies\s*:", line):
+            in_proxies = True
+            current = {}
+            continue
+        if in_proxies and re.match(r"^[^\s#][^:]*\s*:", line):
+            flush_yaml_item()
+            current = {}
+            in_proxies = False
+            continue
+        if not in_proxies:
+            continue
+        match = re.match(r"^\s*-\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if match:
+            flush_yaml_item()
+            current = {match.group(1).lower(): _scalar(match.group(2))}
+            continue
+        match = re.match(r"^\s+([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if match:
+            current[match.group(1).lower()] = _scalar(match.group(2))
+    flush_yaml_item()
+    return records
 
 
 def iter_records(text: str) -> Iterable[str]:
+    structured = _structured_records(text)
+    if structured:
+        yield from structured
+        return
+
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line[0] in "#/<!" or line.startswith("//"):
+        line = raw.strip().lstrip("\ufeff")
+        if not line or line.startswith(("#", "//", "<", "!")):
             continue
+        # 一条代理 URI 的备注可包含空格，必须整体保留。
+        if PROXY_URI_RE.match(line):
+            yield line
+            continue
+
+        # 常见 CSV: IP, ..., Port, ..., CountryCode
         if "," in line and not line.lower().startswith("ip,"):
             parts = [part.strip() for part in line.split(",")]
             if (
@@ -404,12 +744,17 @@ def iter_records(text: str) -> Iterable[str]:
                 and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", parts[0])
                 and parts[2].isdigit()
             ):
-                cc = parts[4].upper()
-                yield f"{parts[0]}:{parts[2]}" + (f"#{cc}" if re.fullmatch(r"[A-Z]{2}", cc) else "")
+                country = parts[4].upper()
+                yield f"{parts[0]}:{parts[2]}" + (
+                    f"#{country}" if re.fullmatch(r"[A-Z]{2}", country) else ""
+                )
                 continue
+
+        # 含管道符的来源行常把备注写在同一行，交给 parse_record 处理。
         if " | " in line:
             yield line
             continue
+
         found = list(TOKEN_RE.finditer(line))
         if len(found) >= 2:
             for match in found:
@@ -418,18 +763,42 @@ def iter_records(text: str) -> Iterable[str]:
             yield line
 
 
-def _better(old: Entry, new: Entry) -> bool:
-    _oh, _op, old_cc, old_region, old_isp = old
-    _nh, _np, new_cc, new_region, new_isp = new
-    old_spec = old_cc != "CF"
-    new_spec = new_cc != "CF"
-    if new_spec != old_spec:
-        return new_spec
-    if new_isp != old_isp:
-        return new_isp
-    if old_spec and new_spec and old_cc == new_cc and old_region and not new_region and not old_isp:
-        return True
-    return False
+class Collector:
+    def __init__(self) -> None:
+        self.best: Dict[Tuple[str, str], Entry] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _rank(item: Entry) -> Tuple[int, int, int, int, int, str, str]:
+        # 备注明确国家 > 国家分组默认值 > 未知；ISP 备注优先于来源名标签。
+        # 来源优先级用于解决同置信度冲突，使并发抓取结果保持确定性。
+        return (
+            item.cc_confidence,
+            int(item.cc != "CF"),
+            int(item.is_isp),
+            int(not item.source_tag),
+            -item.source_priority,
+            item.cc,
+            item.tag,
+        )
+
+    def add(self, item: Entry) -> None:
+        key = (item.host.lower(), item.port)
+        with self._lock:
+            old = self.best.get(key)
+            if old is None or self._rank(item) > self._rank(old):
+                self.best[key] = item
+
+    def lines_by_cc(self) -> Dict[str, List[str]]:
+        grouped: Dict[str, List[str]] = defaultdict(list)
+        for item in self.best.values():
+            line = f"{format_host(item.host)}:{item.port}#{item.cc}"
+            if item.tag:
+                line += f"-{item.tag}"
+            grouped[item.cc].append(line)
+        for rows in grouped.values():
+            rows.sort(key=_line_sort_key)
+        return grouped
 
 
 def _line_sort_key(line: str) -> tuple:
@@ -442,32 +811,7 @@ def _line_sort_key(line: str) -> tuple:
         ip = ipaddress.ip_address(host)
         return (0 if ip.version == 4 else 1, ip.packed, int(port))
     except ValueError:
-        return (2, host.lower().encode(), int(port))
-
-
-class Collector:
-    def __init__(self) -> None:
-        self.best: Dict[Tuple[str, str], Entry] = {}
-        self._lock = threading.Lock()
-
-    def add(self, item: Entry) -> None:
-        host, port, _cc, _region, _is_isp = item
-        key = (host.lower(), port)
-        with self._lock:
-            old = self.best.get(key)
-            if old is None or _better(old, item):
-                self.best[key] = item
-
-    def lines_by_cc(self) -> Dict[str, List[str]]:
-        grouped: Dict[str, List[str]] = defaultdict(list)
-        for host, port, cc, region, _is_isp in self.best.values():
-            line = f"{format_host(host)}:{port}#{cc}"
-            if region:
-                line += f"|{region}"
-            grouped[cc].append(line)
-        for rows in grouped.values():
-            rows.sort(key=_line_sort_key)
-        return grouped
+        return (2, host.lower().encode("utf-8"), int(port))
 
 
 def feed_text(
@@ -476,6 +820,7 @@ def feed_text(
     default_cc: str = "",
     source_region: str = "",
     default_port: str = "",
+    source_priority: int = 0,
 ) -> int:
     count = 0
     for record in iter_records(text):
@@ -484,89 +829,117 @@ def feed_text(
             default_port=default_port or DEFAULT_PORT,
             default_cc=default_cc,
             source_region=source_region,
+            source_priority=source_priority,
         )
-        if not parsed:
-            continue
-        collector.add(parsed)
-        count += 1
+        if parsed is not None:
+            collector.add(parsed)
+            count += 1
     return count
 
 
 def build_jobs() -> List[Job]:
     jobs: List[Job] = []
-    seen_url = set()
+    seen_urls = set()
+    priority = 0
+
     for name, raw in SOURCES.items():
-        if raw.startswith("sub://"):
-            continue
-        if raw.startswith(("http://", "https://")):
-            url, port = split_url_port(raw)
-            if url in seen_url:
-                continue
-            seen_url.add(url)
-            jobs.append(("url", name, url, "", port))
+        raw = raw.strip()
+        if raw.lower().startswith(("http://", "https://", "sub://")):
+            normalized = normalize_subscription_url(raw)
+            url, port = split_url_port(normalized)
+            if url not in seen_urls:
+                seen_urls.add(url)
+                jobs.append(Job(
+                    name=name,
+                    url=url,
+                    default_port=port,
+                    is_subscription=raw.lower().startswith("sub://"),
+                    priority=priority,
+                ))
         else:
-            jobs.append(("inline", name, raw, "", DEFAULT_PORT))
+            # 非 URL 项按用户原始约定，直接作为 IP / 域名记录。
+            jobs.append(Job(name=name, inline=raw, default_port=DEFAULT_PORT, priority=priority))
+        priority += 1
+
     for name, template, countries, upper in GROUPED_SOURCES:
-        for cc in countries:
-            code = norm_cc(cc)
-            path_cc = code.upper() if upper else code.lower()
-            url = template.format(cc=path_cc)
-            if url in seen_url:
+        for country in countries:
+            path_cc = country.upper() if upper else country.lower()
+            url, port = split_url_port(template.format(cc=path_cc))
+            if url in seen_urls:
                 continue
-            seen_url.add(url)
-            jobs.append(("url", f"{name}/{code}", url, code, ""))
+            seen_urls.add(url)
+            jobs.append(Job(
+                name=f"{name}/{country.upper()}",
+                url=url,
+                default_cc=country.upper(),
+                default_port=port,
+                priority=priority,
+            ))
+            priority += 1
     return jobs
 
 
-def run_job(job: Job, collector: Collector) -> Tuple[str, int, str]:
-    kind, name, payload, default_cc, port = job
+def run_job(job: Job, collector: Collector) -> JobResult:
     try:
-        text = payload if kind == "inline" else fetch(payload)
-    except Exception as exc:  # noqa: BLE001
-        return name, 0, str(exc)
-    if not text:
-        return name, 0, "空响应"
-    region = name.split("/", 1)[0] if "/" in name else ""
-    count = feed_text(
-        text,
-        collector,
-        default_cc=default_cc,
-        source_region=region,
-        default_port=port,
-    )
-    return name, count, ""
+        payload = job.inline if not job.url else fetch(job.url)
+        if not payload:
+            return JobResult(job.name, 0, "空响应或 HTML 页面")
+        if job.is_subscription:
+            payload = decode_subscription_payload(payload)
+        source_tag = job.name.split("/", 1)[0] if "/" in job.name else ""
+        count = feed_text(
+            payload,
+            collector,
+            default_cc=job.default_cc,
+            source_region=source_tag,
+            default_port=job.default_port,
+            source_priority=job.priority,
+        )
+        if count == 0:
+            return JobResult(job.name, 0, "未解析到有效 IP / 域名 / 节点")
+        return JobResult(job.name, count)
+    except Exception as exc:  # 单个来源失败不得拖垮整个任务
+        return JobResult(job.name, 0, f"{type(exc).__name__}: {exc}")
 
 
-def write_output(collector: Collector) -> List[str]:
+def write_output(collector: Collector, output_file: str = OUTPUT_FILE) -> List[str]:
     grouped = collector.lines_by_cc()
     lines: List[str] = []
-    emitted = set()
+    for country in ORDER:
+        lines.extend(grouped.pop(country, []))
+    for country in sorted(grouped):
+        lines.extend(grouped[country])
 
-    def emit(cc: str) -> None:
-        for item in grouped.get(cc, []):
-            if item not in emitted:
-                emitted.add(item)
-                lines.append(item)
+    # 空结果不覆盖上次成功结果，避免源站故障导致输出被清空。
+    if not lines:
+        log("[保护] 本轮没有有效记录，保留已有输出文件。")
+        return []
 
-    for cc in ORDER:
-        emit(cc)
-    for cc in sorted(grouped):
-        if cc not in ORDER:
-            emit(cc)
-
-    content = "\n".join(lines) + ("\n" if lines else "")
-    out_dir = os.path.dirname(os.path.abspath(OUTPUT_FILE)) or "."
-    fd, tmp_path = tempfile.mkstemp(prefix=".best_ips_", suffix=".tmp", dir=out_dir)
+    target = Path(output_file)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        os.replace(tmp_path, OUTPUT_FILE)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", delete=False,
+            dir=str(target.parent), prefix=target.name + ".", suffix=".tmp",
+        ) as handle:
+            temp_path = handle.name
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, target)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
     return lines
 
+
+# ============================================================
+# 自检
+# ============================================================
 
 def self_check() -> None:
     cases = [
@@ -578,55 +951,131 @@ def self_check() -> None:
         ("104.18.40.100:2096#Canada", "104.18.40.100", "2096", "CA", ""),
         ("socks5://165.154.20.187:10808", "165.154.20.187", "10808", "CF", ""),
         ("shopify.com:443#优选 | shopify.com", "shopify.com", "443", "CF", ""),
-        ("Cm.Soso.Edu.Kg", "Cm.Soso.Edu.Kg", "443", "CF", ""),
+        ("Cm.Soso.Edu.Kg", "cm.soso.edu.kg", "443", "CF", ""),
         ("104.18.33.50#US 美国节点 | 01", "104.18.33.50", "443", "US", ""),
         ("172.64.158.198#HKG", "172.64.158.198", "443", "HK", ""),
         ("104.17.22.231#CF 移动优选", "104.17.22.231", "443", "CF", "移动"),
         ("104.18.85.29#CMCC", "104.18.85.29", "443", "CF", "移动"),
+        ("vless://uuid@example.com:8443#US-LAX", "example.com", "8443", "US", ""),
+        ("trojan://password@example.com:443#JP-Tokyo", "example.com", "443", "JP", ""),
+        ("socks5://user:pass@example.com:10808#HK-SOCKS", "example.com", "10808", "HK", ""),
     ]
-    for raw, host, port, cc, region in cases:
+    for raw, host, port, cc, tag in cases:
         got = parse_record(raw)
         assert got is not None, raw
-        assert got[0] == host and got[1] == port and got[2] == cc and got[3] == region, (raw, got)
+        assert (got.host, got.port, got.cc, got.tag) == (host, port, cc, tag), (raw, got)
+
     assert parse_record("104.17.164.774") is None
     assert parse_record("127.0.0.1:443") is None
     assert parse_record("ipv4.list.updated.at#Upd20261020_11:51") is None
+    assert parse_record("[2606:4700::1]junk:443") is None
+    assert parse_record("example.com:1234") is None  # 不在端口白名单
+
     multi = list(iter_records("8.222.219.140#SG 47.57.245.232#HK"))
     assert len(multi) == 2, multi
     kept = list(iter_records("43.175.131.30:443#天诚优选1 | 港岛茶记 | HK | 43.175.131.30:443"))
-    assert len(kept) == 1 and parse_record(kept[0])[2] == "HK"
-    url, port = split_url_port("https://example.com/a.txt?port=8443&x=1")
-    assert url == "https://example.com/a.txt?x=1" and port == "8443"
+    assert len(kept) == 1 and parse_record(kept[0]).cc == "HK"
+
+    url, port = split_url_port("https://example.com/a.txt?port=8443&x=a%2Fb")
+    assert url == "https://example.com/a.txt?x=a%2Fb" and port == "8443"
+    url, port = split_url_port("https://example.com/?port=random")
+    assert url.endswith("?port=random") and port == ""
+
+    # 明确国家标签应胜过分组默认国家，且结果不依赖插入先后。
+    first = parse_record("1.1.1.1#JP", default_cc="US")
+    second = parse_record("1.1.1.1", default_cc="US")
+    assert first and second and first.cc_confidence > second.cc_confidence
+    collector_a, collector_b = Collector(), Collector()
+    collector_a.add(first); collector_a.add(second)
+    collector_b.add(second); collector_b.add(first)
+    assert collector_a.best[("1.1.1.1", "443")].cc == "JP"
+    assert collector_b.best[("1.1.1.1", "443")].cc == "JP"
+
+    # Base64 订阅解码及 VMess / SS URI。
+    encoded = base64.b64encode(b"vless://uuid@example.com:443#US-Test").decode()
+    decoded = decode_subscription_payload(encoded)
+    assert decoded.startswith("vless://")
+    vmess_payload = base64.b64encode(json.dumps({"add": "example.com", "port": 443, "ps": "US-VMess"}).encode()).decode()
+    vmess_entry = parse_record("vmess://" + vmess_payload)
+    assert vmess_entry and vmess_entry.host == "example.com" and vmess_entry.cc == "US"
+    ss_payload = base64.b64encode(b"aes-128-gcm:password@example.com:443").decode()
+    ss_entry = parse_record("ss://" + ss_payload + "#JP-SS")
+    assert ss_entry and ss_entry.host == "example.com" and ss_entry.cc == "JP"
+
+    clash_yaml = """proxies:
+  - name: HK-01
+    type: vless
+    server: example.com
+    port: 443
+  - name: JP-01
+    type: trojan
+    server: 2.2.2.2
+    port: 8443
+proxy-groups:
+  - name: AUTO
+"""
+    yaml_rows = list(iter_records(clash_yaml))
+    assert len(yaml_rows) == 2, yaml_rows
+    assert parse_record(yaml_rows[0]).host == "example.com"
+    json_rows = list(iter_records('{"outbounds":[{"type":"vless","tag":"US-1","server":"example.com","server_port":443}]}'))
+    assert len(json_rows) == 1 and parse_record(json_rows[0]).cc == "US", json_rows
+
+    encoded_yaml = base64.b64encode(clash_yaml.encode()).decode()
+    assert "proxies:" in decode_subscription_payload(encoded_yaml)
+    sub_jobs = [job for job in build_jobs() if job.is_subscription]
+    assert len(sub_jobs) == sum(1 for value in SOURCES.values() if value.lower().startswith("sub://"))
 
 
-def main() -> None:
+# ============================================================
+# 主程序
+# ============================================================
+
+def main(argv: Optional[List[str]] = None) -> int:
+    global FETCH_TIMEOUT
+    parser = argparse.ArgumentParser(description="聚合公开优选 IP / 域名")
+    parser.add_argument("--workers", type=int, default=WORKERS, help="并发抓取数")
+    parser.add_argument("--timeout", type=int, default=FETCH_TIMEOUT, help="单次请求超时秒数")
+    parser.add_argument("--output", default=OUTPUT_FILE, help="输出文件路径")
+    args = parser.parse_args(argv)
+
+    FETCH_TIMEOUT = max(3, args.timeout)
+    workers = max(1, args.workers)
+
     self_check()
-    started = time.time()
+    started = time.monotonic()
     collector = Collector()
     jobs = build_jobs()
-    stats: Dict[str, Tuple[int, str]] = {}
-    log(f"[开始] {len(jobs)} 个源，并发 {WORKERS}")
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        futures = {pool.submit(run_job, job, collector): job[1] for job in jobs}
-        for future in as_completed(futures):
-            name, count, err = future.result()
-            stats[name] = (count, err)
-            if err:
-                log(f"[失败] {name}: {err}")
+    workers = min(workers, max(1, len(jobs)))
+    stats: Dict[str, JobResult] = {}
+
+    log(f"[开始] {len(jobs)} 个来源，并发 {workers}")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_map = {pool.submit(run_job, job, collector): job.name for job in jobs}
+        for future in as_completed(future_map):
+            name = future_map[future]
+            try:
+                result = future.result()
+            except Exception as exc:  # 最后一层保护
+                result = JobResult(name, 0, f"未处理异常: {type(exc).__name__}: {exc}")
+            stats[name] = result
+            if result.error:
+                log(f"[失败] {name}: {result.error}")
             else:
-                log(f"[完成] {name}: {count} 条")
-    lines = write_output(collector)
-    hit = sum(count for count, err in stats.values() if not err)
-    failed = sorted(name for name, (_c, err) in stats.items() if err)
-    log("---- 命中 ----")
-    for name, (count, err) in sorted(stats.items()):
-        if count:
-            log(f"  {name}: {count}")
-    log(f"解析命中: {hit}")
-    log(f"去重后: {len(lines)} -> {OUTPUT_FILE}")
-    log(f"失败 {len(failed)} 个" + (f": {', '.join(failed)}" if failed else ""))
-    log(f"用时 {time.time() - started:.1f}s")
+                log(f"[完成] {name}: {result.count} 条")
+
+    lines = write_output(collector, args.output)
+    parsed_total = sum(result.count for result in stats.values())
+    failed = sorted(name for name, result in stats.items() if result.error)
+    log("---- 汇总 ----")
+    for name, result in sorted(stats.items()):
+        if result.count:
+            log(f"  {name}: {result.count}")
+    log(f"解析命中: {parsed_total}")
+    log(f"去重后: {len(lines)} -> {args.output}")
+    log(f"失败来源: {len(failed)}" + (f" ({', '.join(failed)})" if failed else ""))
+    log(f"用时: {time.monotonic() - started:.1f}s")
+    return 0 if lines else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
