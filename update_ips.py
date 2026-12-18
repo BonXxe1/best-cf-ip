@@ -794,7 +794,8 @@ class Collector:
         for item in self.best.values():
             line = f"{format_host(item.host)}:{item.port}#{item.cc}"
             if item.tag:
-                line += f"-{item.tag}"
+                # 输出格式统一为：IP:端口#国家代码|地区/来源标签
+                line += f"|{item.tag}"
             grouped[item.cc].append(line)
         for rows in grouped.values():
             rows.sort(key=_line_sort_key)
@@ -1024,6 +1025,17 @@ proxy-groups:
     assert "proxies:" in decode_subscription_payload(encoded_yaml)
     sub_jobs = [job for job in build_jobs() if job.is_subscription]
     assert len(sub_jobs) == sum(1 for value in SOURCES.values() if value.lower().startswith("sub://"))
+
+    # 输出格式必须为 IP:端口#国家代码|地区/来源标签。
+    output_check = Collector()
+    tagged = parse_record(
+        "2.27.109.62:443", default_cc="HK", source_region="tiancheng3"
+    )
+    assert tagged is not None
+    output_check.add(tagged)
+    assert output_check.lines_by_cc()["HK"] == [
+        "2.27.109.62:443#HK|tiancheng3"
+    ]
 
 
 # ============================================================
